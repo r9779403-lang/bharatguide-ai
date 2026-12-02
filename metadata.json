@@ -1,0 +1,8 @@
+{
+  "name": "BharatGuide AI",
+  "description": "India's information, made simple. AI-powered guidance for scholarships, government schemes, education, and official documents.",
+  "requestFramePermissions": [],
+  "majorCapabilities": [
+    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
+  ]
+}
