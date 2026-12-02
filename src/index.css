@@ -41,3 +41,67 @@
     scroll-behavior: auto !important;
   }
 }
+
+
+/* BharatGuide AI default dark theme */
+:root {
+  color-scheme: dark;
+}
+
+html, body, #root {
+  min-height: 100%;
+  background: #0b1220;
+}
+
+body {
+  color: #e8edf5;
+}
+
+#root .bg-white,
+#root [class~="bg-slate-50"],
+#root [class~="bg-slate-100"] {
+  background-color: #111c2f !important;
+}
+
+#root [class*="bg-[#F8FAFC]"] { background-color: #0b1220 !important; }
+#root [class*="bg-[#F3F8F6]"],
+#root [class*="bg-[#E8F2EE]"] { background-color: #172a27 !important; }
+#root [class*="bg-[#FDF4EE]"] { background-color: #33251d !important; }
+#root [class*="bg-[#EEF2F7]"] { background-color: #182438 !important; }
+#root [class*="bg-[#0F172A]"],
+#root [class*="bg-[#0B162C]"] { background-color: #0b1220 !important; }
+
+#root [class~="text-slate-900"],
+#root [class~="text-slate-800"],
+#root [class*="text-[#0F172A]"],
+#root [class*="text-[#0B162C]"] { color: #e8edf5 !important; }
+#root [class~="text-slate-700"] { color: #d5deeb !important; }
+#root [class~="text-slate-600"] { color: #bac7d8 !important; }
+#root [class~="text-slate-500"] { color: #9aabc0 !important; }
+#root [class~="text-slate-400"] { color: #8496ad !important; }
+#root [class*="text-[#24594B]"],
+#root [class*="text-[#2E6F5E]"] { color: #8bd0b0 !important; }
+#root [class*="text-[#B95214]"] { color: #ffb27f !important; }
+
+#root [class~="border-slate-100"],
+#root [class~="border-slate-200"],
+#root [class~="border-slate-300"],
+#root [class*="border-[#0B162C]"] { border-color: #29384e !important; }
+#root [class~="divide-slate-100"] > :not([hidden]) ~ :not([hidden]) {
+  border-color: #29384e !important;
+}
+
+#root [class~="bg-red-50"] { background-color: #351d27 !important; }
+#root [class~="border-red-200"] { border-color: #713747 !important; }
+#root [class~="text-red-700"],
+#root [class~="text-red-600"] { color: #ff9aa8 !important; }
+
+#root input,
+#root textarea,
+#root select {
+  background-color: #111c2f;
+  color: #e8edf5;
+  border-color: #35445a;
+}
+#root input::placeholder,
+#root textarea::placeholder { color: #8496ad; }
