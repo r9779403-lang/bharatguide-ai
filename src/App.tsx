@@ -497,7 +497,7 @@ export default function App() {
   };
 
   return (
-    <div className="min-h-screen flex bg-[#F8FAFC] text-[#0F172A]">
+    <div className="min-h-screen flex bg-[#0B1220] text-[#E8EDF5]">
       <Sidebar
         activeSection={activeSection}
         onSelectSection={navigateToSection}
