@@ -82,9 +82,25 @@ async function authenticatedUser(req) {
 }
 async function createSchema() {
   await pool.query(`
+    CREATE TABLE IF NOT EXISTS bg_users (
+      id TEXT PRIMARY KEY,
+      full_name TEXT NOT NULL,
+      email TEXT UNIQUE,
+      mobile TEXT,
+      email_verified BOOLEAN NOT NULL DEFAULT FALSE,
+      mobile_verified BOOLEAN NOT NULL DEFAULT FALSE,
+      created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+      username TEXT,
+      password_hash TEXT,
+      password_salt TEXT
+    );
     ALTER TABLE bg_users ADD COLUMN IF NOT EXISTS username TEXT;
     ALTER TABLE bg_users ADD COLUMN IF NOT EXISTS password_hash TEXT;
     ALTER TABLE bg_users ADD COLUMN IF NOT EXISTS password_salt TEXT;
+    ALTER TABLE bg_users ADD COLUMN IF NOT EXISTS email TEXT;
+    ALTER TABLE bg_users ADD COLUMN IF NOT EXISTS mobile TEXT;
+    ALTER TABLE bg_users ADD COLUMN IF NOT EXISTS email_verified BOOLEAN NOT NULL DEFAULT FALSE;
+    ALTER TABLE bg_users ADD COLUMN IF NOT EXISTS mobile_verified BOOLEAN NOT NULL DEFAULT FALSE;
     ALTER TABLE bg_users ALTER COLUMN email DROP NOT NULL;
     ALTER TABLE bg_users ALTER COLUMN mobile DROP NOT NULL;
     CREATE UNIQUE INDEX IF NOT EXISTS bg_users_username_lower_uidx ON bg_users (LOWER(username)) WHERE username IS NOT NULL;
