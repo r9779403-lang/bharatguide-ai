@@ -1,23 +1,20 @@
 import express from "express";
-import nodemailer from "nodemailer";
 import pg from "pg";
 import crypto from "node:crypto";
+import { promisify } from "node:util";
 
 const { Pool } = pg;
+const scrypt = promisify(crypto.scrypt);
 const app = express();
 const PORT = Number(process.env.PORT || 10000);
 const FRONTEND_ORIGIN = process.env.FRONTEND_ORIGIN;
-const pool = process.env.DATABASE_URL
-  ? new Pool({
-      connectionString: process.env.DATABASE_URL,
-      ssl: process.env.DATABASE_URL.includes("localhost")
-        ? false
-        : { rejectUnauthorized: false },
-      max: 5,
-      idleTimeoutMillis: 30000,
-      connectionTimeoutMillis: 10000,
-    })
-  : null;
+const pool = process.env.DATABASE_URL ? new Pool({
+  connectionString: process.env.DATABASE_URL,
+  ssl: process.env.DATABASE_URL.includes("localhost") ? false : { rejectUnauthorized: false },
+  max: 5, idleTimeoutMillis: 30000, connectionTimeoutMillis: 10000,
+}) : null;
+const cookieName = "bg_session";
+const attempts = new Map();
 
 app.disable("x-powered-by");
 app.use((req, res, next) => {
@@ -36,68 +33,61 @@ app.use((req, res, next) => {
 });
 app.use(express.json({ limit: "20kb" }));
 
-const sha256 = (value) =>
-  crypto.createHash("sha256").update(value).digest("hex");
-const otpHash = (email, code) =>
-  crypto.createHmac("sha256", process.env.OTP_SECRET || process.env.SESSION_SECRET || "missing-config")
-    .update(email.toLowerCase() + ":" + code)
-    .digest("hex");
-const normalizeEmail = (value) => String(value || "").trim().toLowerCase();
-const emailOk = (value) => /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(value);
-const mobileOk = (value) => /^\+?[1-9]\d{7,14}$/.test(value);
-const cookieName = "bg_session";
+const sha256 = (value) => crypto.createHash("sha256").update(value).digest("hex");
+const normalizeName = (value) => String(value || "").trim().replace(/\s+/g, " ");
+const nameKey = (value) => normalizeName(value).toLowerCase();
+const validName = (value) => /^[\p{L}\p{N} _.-]{3,40}$/u.test(value);
+const getToken = (req) => req.headers.cookie?.split(";").map(x => x.trim()).find(x => x.startsWith(cookieName + "="))?.slice(cookieName.length + 1);
 
-function requireConfig(res) {
-  const missing = [];
-  if (!pool) missing.push("DATABASE_URL");
-  if (!process.env.SESSION_SECRET) missing.push("SESSION_SECRET");
-  if (!process.env.SMTP_HOST || !process.env.SMTP_USER || !process.env.SMTP_PASS || !process.env.SMTP_FROM) {
-    missing.push("SMTP_HOST/SMTP_USER/SMTP_PASS/SMTP_FROM");
-  }
-  if (missing.length) {
-    res.status(503).json({
-      error: "Authentication is not configured yet.",
-      missing,
-    });
-    return false;
+function databaseRequired(res) {
+  if (!pool) { res.status(503).json({ error: "Database is not configured yet." }); return false; }
+  if (!process.env.SESSION_SECRET || process.env.SESSION_SECRET.length < 32) {
+    res.status(503).json({ error: "SESSION_SECRET must be set to a random value of at least 32 characters." }); return false;
   }
   return true;
 }
-
-function getMailer() {
-  return nodemailer.createTransport({
-    host: process.env.SMTP_HOST,
-    port: Number(process.env.SMTP_PORT || 587),
-    secure: String(process.env.SMTP_SECURE || "false") === "true",
-    auth: { user: process.env.SMTP_USER, pass: process.env.SMTP_PASS },
-  });
+async function hashPassword(password, salt = crypto.randomBytes(16).toString("hex")) {
+  const derived = await scrypt(password, salt, 64);
+  return { salt, hash: Buffer.from(derived).toString("hex") };
 }
-
+async function verifyPassword(password, salt, expected) {
+  const actual = Buffer.from(await scrypt(password, salt, 64));
+  const wanted = Buffer.from(expected, "hex");
+  return actual.length === wanted.length && crypto.timingSafeEqual(actual, wanted);
+}
+function setSessionCookie(res, token) {
+  res.cookie(cookieName, token, { httpOnly: true, secure: process.env.NODE_ENV === "production", sameSite: "lax", path: "/", maxAge: 30 * 24 * 60 * 60 * 1000 });
+}
+function rateLimited(req, res, next) {
+  const key = req.ip + ":" + req.path;
+  const now = Date.now();
+  const entry = attempts.get(key) || { count: 0, start: now };
+  if (now - entry.start > 15 * 60 * 1000) { entry.count = 0; entry.start = now; }
+  entry.count++;
+  attempts.set(key, entry);
+  if (entry.count > 12) return res.status(429).json({ error: "Too many attempts. Please try again after 15 minutes." });
+  next();
+}
+async function authenticatedUser(req) {
+  const raw = getToken(req);
+  if (!raw || !pool) return null;
+  const token = decodeURIComponent(raw);
+  const result = await pool.query(
+    `SELECT u.id, u.full_name, u.username
+     FROM bg_sessions s JOIN bg_users u ON u.id=s.user_id
+     WHERE s.token_hash=$1 AND s.expires_at>NOW()`,
+    [sha256(token)]
+  );
+  return result.rows[0] || null;
+}
 async function createSchema() {
-  if (!pool) return;
   await pool.query(`
-    CREATE TABLE IF NOT EXISTS bg_users (
-      id TEXT PRIMARY KEY,
-      full_name TEXT NOT NULL,
-      email TEXT NOT NULL UNIQUE,
-      mobile TEXT NOT NULL,
-      email_verified BOOLEAN NOT NULL DEFAULT FALSE,
-      mobile_verified BOOLEAN NOT NULL DEFAULT FALSE,
-      created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
-    );
-    CREATE TABLE IF NOT EXISTS bg_email_otps (
-      id TEXT PRIMARY KEY,
-      email TEXT NOT NULL,
-      otp_hash TEXT NOT NULL,
-      purpose TEXT NOT NULL CHECK (purpose IN ('signup','login')),
-      full_name TEXT,
-      mobile TEXT,
-      attempts INTEGER NOT NULL DEFAULT 0,
-      expires_at TIMESTAMPTZ NOT NULL,
-      created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
-    );
-    CREATE INDEX IF NOT EXISTS bg_email_otps_email_created_idx
-      ON bg_email_otps(email, created_at DESC);
+    ALTER TABLE bg_users ADD COLUMN IF NOT EXISTS username TEXT;
+    ALTER TABLE bg_users ADD COLUMN IF NOT EXISTS password_hash TEXT;
+    ALTER TABLE bg_users ADD COLUMN IF NOT EXISTS password_salt TEXT;
+    ALTER TABLE bg_users ALTER COLUMN email DROP NOT NULL;
+    ALTER TABLE bg_users ALTER COLUMN mobile DROP NOT NULL;
+    CREATE UNIQUE INDEX IF NOT EXISTS bg_users_username_lower_uidx ON bg_users (LOWER(username)) WHERE username IS NOT NULL;
     CREATE TABLE IF NOT EXISTS bg_sessions (
       token_hash TEXT PRIMARY KEY,
       user_id TEXT NOT NULL REFERENCES bg_users(id) ON DELETE CASCADE,
@@ -108,201 +98,84 @@ async function createSchema() {
   `);
 }
 
-function setSessionCookie(res, token) {
-  res.cookie(cookieName, token, {
-    httpOnly: true,
-    secure: process.env.NODE_ENV === "production",
-    sameSite: "lax",
-    path: "/",
-    maxAge: 30 * 24 * 60 * 60 * 1000,
-  });
-}
-
-async function authenticatedUser(req) {
-  const token = req.headers.cookie
-    ?.split(";")
-    .map((part) => part.trim())
-    .find((part) => part.startsWith(cookieName + "="))
-    ?.slice(cookieName.length + 1);
-  if (!token || !pool) return null;
-  const tokenHash = sha256(decodeURIComponent(token));
-  const result = await pool.query(
-    `SELECT u.id, u.full_name, u.email, u.mobile, u.email_verified, u.mobile_verified
-     FROM bg_sessions s JOIN bg_users u ON u.id = s.user_id
-     WHERE s.token_hash = $1 AND s.expires_at > NOW()`,
-    [tokenHash]
-  );
-  return result.rows[0] || null;
-}
-
-app.get("/api/health", (req, res) => {
-  res.json({
-    ok: true,
-    service: "bharatguide-auth-api",
-    databaseConfigured: Boolean(pool),
-    emailConfigured: Boolean(process.env.SMTP_HOST && process.env.SMTP_USER && process.env.SMTP_PASS && process.env.SMTP_FROM),
-  });
+app.get("/api/health", async (req, res) => {
+  let databaseConnected = false;
+  if (pool) { try { await pool.query("SELECT 1"); databaseConnected = true; } catch {} }
+  res.json({ ok: true, service: "bharatguide-auth-api", databaseConfigured: Boolean(pool), databaseConnected, authMode: "name-password" });
 });
 
-app.post("/api/auth/request-otp", async (req, res) => {
-  if (!requireConfig(res)) return;
-  const email = normalizeEmail(req.body?.email);
-  const purpose = req.body?.purpose === "signup" ? "signup" : "login";
-  const fullName = String(req.body?.fullName || "").trim().slice(0, 100);
-  const mobile = String(req.body?.mobile || "").trim();
-  if (!emailOk(email)) return res.status(400).json({ error: "Enter a valid email address." });
-  if (purpose === "signup" && (!fullName || !mobileOk(mobile))) {
-    return res.status(400).json({ error: "Full name and a valid mobile number with country code are required." });
-  }
-
+app.post("/api/auth/signup", rateLimited, async (req, res) => {
+  if (!databaseRequired(res)) return;
+  const fullName = normalizeName(req.body?.name);
+  const username = nameKey(fullName);
+  const password = String(req.body?.password || "");
+  if (!validName(fullName)) return res.status(400).json({ error: "Name must be 3–40 characters and may contain letters, numbers, spaces, dot, underscore or hyphen." });
+  if (password.length < 8 || password.length > 128) return res.status(400).json({ error: "Password must be 8–128 characters." });
   try {
-    const recent = await pool.query(
-      "SELECT COUNT(*)::int AS count FROM bg_email_otps WHERE email=$1 AND created_at > NOW() - INTERVAL '1 hour'",
-      [email]
+    const existing = await pool.query("SELECT id FROM bg_users WHERE LOWER(username)=$1", [username]);
+    if (existing.rowCount) return res.status(409).json({ error: "This name is already registered. Please login or choose another name." });
+    const { salt, hash } = await hashPassword(password);
+    const id = crypto.randomUUID();
+    const inserted = await pool.query(
+      `INSERT INTO bg_users(id,full_name,username,password_hash,password_salt,email,mobile,email_verified,mobile_verified)
+       VALUES($1,$2,$3,$4,$5,NULL,NULL,FALSE,FALSE)
+       RETURNING id,full_name,username`,
+      [id, fullName, username, hash, salt]
     );
-    if (recent.rows[0].count >= 5) {
-      return res.status(429).json({ error: "Too many OTP requests. Try again later." });
-    }
-    const last = await pool.query(
-      "SELECT created_at FROM bg_email_otps WHERE email=$1 ORDER BY created_at DESC LIMIT 1",
-      [email]
-    );
-    if (last.rows[0] && Date.now() - new Date(last.rows[0].created_at).getTime() < 60_000) {
-      return res.status(429).json({ error: "Please wait one minute before requesting another OTP." });
-    }
-
-    if (purpose === "signup") {
-      const existing = await pool.query("SELECT id FROM bg_users WHERE email=$1", [email]);
-      if (existing.rowCount) return res.status(409).json({ error: "An account already exists. Please sign in." });
-    } else {
-      const existing = await pool.query("SELECT id FROM bg_users WHERE email=$1 AND email_verified=TRUE", [email]);
-      if (!existing.rowCount) return res.status(404).json({ error: "No verified account found. Please create an account first." });
-    }
-
-    const code = String(crypto.randomInt(100000, 1000000));
-    const otpId = crypto.randomUUID();
-    await pool.query(
-      `INSERT INTO bg_email_otps(id,email,otp_hash,purpose,full_name,mobile,expires_at)
-       VALUES($1,$2,$3,$4,$5,$6,NOW() + INTERVAL '10 minutes')`,
-      [otpId, email, otpHash(email, code), purpose, purpose === "signup" ? fullName : null, purpose === "signup" ? mobile : null]
-    );
-
-    try {
-      await getMailer().sendMail({
-        from: process.env.SMTP_FROM,
-        to: email,
-        subject: "Your BharatGuide AI verification code",
-        text: `Your BharatGuide AI verification code is ${code}. It expires in 10 minutes. If you did not request this, you can ignore this email.`,
-        html: `<div style="font-family:Arial,sans-serif;max-width:480px;margin:auto;padding:24px;color:#172033"><h2>BharatGuide AI</h2><p>Your email verification code is:</p><div style="font-size:32px;letter-spacing:8px;font-weight:bold;padding:16px;background:#f1f5f9;border-radius:10px;text-align:center">${code}</div><p>This code expires in 10 minutes. Never share it with anyone.</p></div>`,
-      });
-    } catch (mailError) {
-      await pool.query("DELETE FROM bg_email_otps WHERE id=$1", [otpId]);
-      console.error("Email delivery failed:", mailError?.message || mailError);
-      return res.status(502).json({ error: "Could not send the email OTP. Check the SMTP settings." });
-    }
-    return res.json({ ok: true, message: "OTP sent to your email. It is valid for 10 minutes." });
-  } catch (error) {
-    console.error("OTP request failed:", error?.message || error);
-    return res.status(500).json({ error: "Unable to request OTP right now." });
-  }
-});
-
-app.post("/api/auth/verify-otp", async (req, res) => {
-  if (!requireConfig(res)) return;
-  const email = normalizeEmail(req.body?.email);
-  const code = String(req.body?.code || "").trim();
-  if (!emailOk(email) || !/^\d{6}$/.test(code)) {
-    return res.status(400).json({ error: "Enter your email and the 6-digit OTP." });
-  }
-  try {
-    const otpResult = await pool.query(
-      `SELECT * FROM bg_email_otps WHERE email=$1 AND expires_at > NOW()
-       ORDER BY created_at DESC LIMIT 1`,
-      [email]
-    );
-    const otp = otpResult.rows[0];
-    if (!otp || otp.attempts >= 5) return res.status(400).json({ error: "OTP expired or unavailable. Request a new code." });
-    if (otpHash(email, code) !== otp.otp_hash) {
-      await pool.query("UPDATE bg_email_otps SET attempts=attempts+1 WHERE id=$1", [otp.id]);
-      return res.status(400).json({ error: "Incorrect OTP. Please try again." });
-    }
-
-    let user;
-    if (otp.purpose === "signup") {
-      const userId = crypto.randomUUID();
-      const inserted = await pool.query(
-        `INSERT INTO bg_users(id,full_name,email,mobile,email_verified,mobile_verified)
-         VALUES($1,$2,$3,$4,TRUE,FALSE)
-         ON CONFLICT(email) DO NOTHING
-         RETURNING id,full_name,email,mobile,email_verified,mobile_verified`,
-        [userId, otp.full_name, email, otp.mobile]
-      );
-      user = inserted.rows[0];
-      if (!user) return res.status(409).json({ error: "Account already exists. Please sign in." });
-    } else {
-      const found = await pool.query(
-        "SELECT id,full_name,email,mobile,email_verified,mobile_verified FROM bg_users WHERE email=$1 AND email_verified=TRUE",
-        [email]
-      );
-      user = found.rows[0];
-      if (!user) return res.status(404).json({ error: "Account not found. Please sign up." });
-    }
-
-    await pool.query("DELETE FROM bg_email_otps WHERE email=$1", [email]);
     const token = crypto.randomBytes(32).toString("base64url");
-    await pool.query(
-      "INSERT INTO bg_sessions(token_hash,user_id,expires_at) VALUES($1,$2,NOW() + INTERVAL '30 days')",
-      [sha256(token), user.id]
-    );
+    await pool.query("INSERT INTO bg_sessions(token_hash,user_id,expires_at) VALUES($1,$2,NOW()+INTERVAL '30 days')", [sha256(token), id]);
     setSessionCookie(res, token);
-    return res.json({ ok: true, user });
+    return res.status(201).json({ ok: true, user: inserted.rows[0] });
   } catch (error) {
-    console.error("OTP verification failed:", error?.message || error);
-    return res.status(500).json({ error: "Unable to verify OTP right now." });
+    if (error.code === "23505") return res.status(409).json({ error: "This name is already registered. Choose another name." });
+    console.error("Registration failed:", error.message);
+    return res.status(500).json({ error: "Unable to create account right now." });
+  }
+});
+
+app.post("/api/auth/login", rateLimited, async (req, res) => {
+  if (!databaseRequired(res)) return;
+  const username = nameKey(req.body?.name);
+  const password = String(req.body?.password || "");
+  if (!username || !password || password.length > 128) return res.status(400).json({ error: "Enter your name and password." });
+  try {
+    const found = await pool.query("SELECT id,full_name,username,password_hash,password_salt FROM bg_users WHERE LOWER(username)=$1", [username]);
+    const user = found.rows[0];
+    if (!user || !user.password_hash || !user.password_salt || !(await verifyPassword(password, user.password_salt, user.password_hash))) {
+      return res.status(401).json({ error: "Incorrect name or password." });
+    }
+    const token = crypto.randomBytes(32).toString("base64url");
+    await pool.query("INSERT INTO bg_sessions(token_hash,user_id,expires_at) VALUES($1,$2,NOW()+INTERVAL '30 days')", [sha256(token), user.id]);
+    setSessionCookie(res, token);
+    return res.json({ ok: true, user: { id: user.id, full_name: user.full_name, username: user.username } });
+  } catch (error) {
+    console.error("Login failed:", error.message);
+    return res.status(500).json({ error: "Unable to login right now." });
   }
 });
 
 app.get("/api/auth/me", async (req, res) => {
-  if (!pool) return res.status(503).json({ error: "Database is not configured." });
+  if (!databaseRequired(res)) return;
   try {
     const user = await authenticatedUser(req);
     if (!user) return res.status(401).json({ error: "Not signed in." });
     return res.json({ user });
-  } catch (error) {
-    console.error("Session lookup failed:", error?.message || error);
-    return res.status(500).json({ error: "Unable to check session." });
-  }
+  } catch (error) { console.error("Session lookup failed:", error.message); return res.status(500).json({ error: "Unable to check session." }); }
 });
 
 app.post("/api/auth/logout", async (req, res) => {
   if (pool) {
-    const token = req.headers.cookie
-      ?.split(";").map((part) => part.trim())
-      .find((part) => part.startsWith(cookieName + "="))
-      ?.slice(cookieName.length + 1);
-    if (token) await pool.query("DELETE FROM bg_sessions WHERE token_hash=$1", [sha256(decodeURIComponent(token))]).catch(() => {});
+    const raw = getToken(req);
+    if (raw) await pool.query("DELETE FROM bg_sessions WHERE token_hash=$1", [sha256(decodeURIComponent(raw))]).catch(() => {});
   }
   res.clearCookie(cookieName, { httpOnly: true, secure: process.env.NODE_ENV === "production", sameSite: "lax", path: "/" });
   res.json({ ok: true });
 });
 
 app.get("/", (req, res) => res.json({ service: "BharatGuide AI authentication API", health: "/api/health" }));
-
 app.listen(PORT, async () => {
   console.log(`BharatGuide auth API listening on ${PORT}`);
-  if (pool) {
-    try {
-      await createSchema();
-      console.log("Authentication database schema is ready.");
-    } catch (error) {
-      console.error("Database initialization failed:", error?.message || error);
-    }
-  } else {
-    console.warn("DATABASE_URL is not set. Auth endpoints will remain unavailable.");
-  }
+  if (pool) { try { await createSchema(); console.log("Name/password authentication schema is ready."); } catch (error) { console.error("Database initialization failed:", error.message); } }
+  else console.warn("DATABASE_URL is not set. Auth endpoints are unavailable.");
 });
-
-process.on("SIGTERM", async () => {
-  if (pool) await pool.end();
-  process.exit(0);
-});
+process.on("SIGTERM", async () => { if (pool) await pool.end(); process.exit(0); });
