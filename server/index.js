@@ -2,6 +2,8 @@ import express from "express";
 import pg from "pg";
 import crypto from "node:crypto";
 import { promisify } from "node:util";
+import OpenAI from "openai";
+import multer from "multer";
 
 const { Pool } = pg;
 const scrypt = promisify(crypto.scrypt);
@@ -14,6 +16,8 @@ const pool = process.env.DATABASE_URL ? new Pool({
   max: 5, idleTimeoutMillis: 30000, connectionTimeoutMillis: 10000,
 }) : null;
 const cookieName = "bg_session";
+const openai = process.env.OPENAI_API_KEY ? new OpenAI({ apiKey: process.env.OPENAI_API_KEY }) : null;
+const upload = multer({ storage: multer.memoryStorage(), limits: { fileSize: 15 * 1024 * 1024, files: 1 } });
 const attempts = new Map();
 
 app.disable("x-powered-by");
@@ -104,6 +108,13 @@ async function createSchema() {
     ALTER TABLE bg_users ALTER COLUMN email DROP NOT NULL;
     ALTER TABLE bg_users ALTER COLUMN mobile DROP NOT NULL;
     CREATE UNIQUE INDEX IF NOT EXISTS bg_users_username_lower_uidx ON bg_users (LOWER(username)) WHERE username IS NOT NULL;
+    CREATE TABLE IF NOT EXISTS bg_rag_documents (
+      id TEXT PRIMARY KEY, user_id TEXT NOT NULL REFERENCES bg_users(id) ON DELETE CASCADE,
+      filename TEXT NOT NULL, openai_file_id TEXT NOT NULL, vector_store_id TEXT NOT NULL,
+      status TEXT NOT NULL DEFAULT 'processing', page_count INTEGER, created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+    );
+    CREATE INDEX IF NOT EXISTS bg_rag_documents_user_idx ON bg_rag_documents(user_id, created_at DESC);
+    CREATE TABLE IF NOT EXISTS bg_rag_settings (id INTEGER PRIMARY KEY CHECK (id=1), vector_store_id TEXT NOT NULL);
     CREATE TABLE IF NOT EXISTS bg_sessions (
       token_hash TEXT PRIMARY KEY,
       user_id TEXT NOT NULL REFERENCES bg_users(id) ON DELETE CASCADE,
@@ -186,6 +197,78 @@ app.post("/api/auth/logout", async (req, res) => {
   }
   res.clearCookie(cookieName, { httpOnly: true, secure: process.env.NODE_ENV === "production", sameSite: "lax", path: "/" });
   res.json({ ok: true });
+});
+
+
+async function ensureVectorStore() {
+  const found = await pool.query("SELECT vector_store_id FROM bg_rag_settings WHERE id=1");
+  if (found.rowCount) return found.rows[0].vector_store_id;
+  const store = await openai.vectorStores.create({ name: "BharatGuide AI Knowledge Base" });
+  await pool.query("INSERT INTO bg_rag_settings(id,vector_store_id) VALUES(1,$1) ON CONFLICT(id) DO NOTHING", [store.id]);
+  const saved = await pool.query("SELECT vector_store_id FROM bg_rag_settings WHERE id=1");
+  return saved.rows[0].vector_store_id;
+}
+app.post("/api/rag/upload", rateLimited, upload.single("file"), async (req,res) => {
+  if (!databaseRequired(res)) return;
+  if (!openai) return res.status(503).json({ error: "OPENAI_API_KEY is not configured on the API service." });
+  try {
+    const user = await authenticatedUser(req);
+    if (!user) return res.status(401).json({ error: "Please login before uploading a PDF." });
+    if (!req.file || (req.file.mimetype !== "application/pdf" && !req.file.originalname.toLowerCase().endsWith(".pdf"))) return res.status(400).json({ error: "Upload a valid PDF file." });
+    const vectorStoreId = await ensureVectorStore();
+    const uploaded = await openai.files.create({ file: new File([req.file.buffer], req.file.originalname, { type: "application/pdf" }), purpose: "assistants" });
+    const documentId = crypto.randomUUID();
+    await pool.query("INSERT INTO bg_rag_documents(id,user_id,filename,openai_file_id,vector_store_id,status) VALUES($1,$2,$3,$4,$5,'processing')", [documentId,user.id,req.file.originalname,uploaded.id,vectorStoreId]);
+    const batch = await openai.vectorStores.files.create(vectorStoreId, { file_id: uploaded.id });
+    res.status(202).json({ ok:true, document:{ id:documentId, filename:req.file.originalname, status:batch.status, fileId:uploaded.id, vectorStoreId } });
+  } catch(error) {
+    console.error("RAG upload failed:", error.message);
+    res.status(500).json({ error:"PDF upload or indexing failed. Check API logs and OpenAI API access." });
+  }
+});
+app.get("/api/rag/documents", async (req,res) => {
+  if (!databaseRequired(res)) return;
+  try {
+    const user = await authenticatedUser(req);
+    if (!user) return res.status(401).json({ error:"Please login." });
+    const result = await pool.query("SELECT id,filename,status,page_count,created_at,openai_file_id,vector_store_id FROM bg_rag_documents WHERE user_id=$1 ORDER BY created_at DESC", [user.id]);
+    const docs = [];
+    for (const d of result.rows) {
+      let status=d.status;
+      try { const f=await openai.vectorStores.files.retrieve(d.vector_store_id,d.openai_file_id); status=f.status; if(status!==d.status) await pool.query("UPDATE bg_rag_documents SET status=$1 WHERE id=$2",[status,d.id]); } catch {}
+      docs.push({id:d.id,filename:d.filename,status,pageCount:d.page_count,uploadedAt:d.created_at});
+    }
+    res.json({documents:docs});
+  } catch(error) { console.error("RAG documents failed:",error.message); res.status(500).json({error:"Unable to load documents."}); }
+});
+app.post("/api/rag/chat", rateLimited, async (req,res) => {
+  if (!databaseRequired(res)) return;
+  if (!openai) return res.status(503).json({ error:"OPENAI_API_KEY is not configured on the API service." });
+  try {
+    const user=await authenticatedUser(req);
+    if(!user) return res.status(401).json({error:"Please login to use document chat."});
+    const query=String(req.body?.query||"").trim();
+    const language=req.body?.language==="hi"?"Hindi":"English";
+    if(!query || query.length>6000) return res.status(400).json({error:"Enter a question (maximum 6000 characters)."});
+    const docs=await pool.query("SELECT DISTINCT vector_store_id FROM bg_rag_documents WHERE user_id=$1 AND status IN ('completed','in_progress') ORDER BY vector_store_id",[user.id]);
+    if(!docs.rowCount) return res.json({content:"No indexed PDF is available yet. Upload a PDF and wait until indexing is complete.",citations:[],noVerifiedSource:true});
+    const response=await openai.responses.create({
+      model:process.env.OPENAI_RAG_MODEL||"gpt-4.1-mini",
+      instructions:"You are BharatGuide AI. Answer in "+language+". Use only retrieved PDF passages as factual evidence. If passages do not answer the question, clearly say the uploaded documents do not contain enough information. Never invent facts, dates, eligibility rules, or citations.",
+      input:query,
+      tools:[{type:"file_search",vector_store_ids:docs.rows.map(x=>x.vector_store_id),max_num_results:8}],
+      tool_choice:"required"
+    });
+    const citations=[];
+    for(const item of response.output||[]) for(const part of item.content||[]) for(const ann of part.annotations||[]) {
+      if(ann.type==="file_citation") citations.push({fileId:ann.file_id,filename:ann.filename||"Uploaded PDF",quote:ann.quote||"",pageNumber:ann.page_number||null});
+    }
+    const unique=[...new Map(citations.map(c=>[c.fileId+":"+c.pageNumber,c])).values()];
+    res.json({content:response.output_text||"The documents did not provide a usable answer.",citations:unique,noVerifiedSource:unique.length===0});
+  } catch(error) {
+    console.error("RAG chat failed:",error.message);
+    res.status(500).json({error:"RAG answer generation failed. Check OpenAI API key, model access, and vector-store indexing."});
+  }
 });
 
 app.get("/", (req, res) => res.json({ service: "BharatGuide AI authentication API", health: "/api/health" }));
