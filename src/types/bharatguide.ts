@@ -16,7 +16,7 @@ export interface SourceCitation {
   id: string;
   documentTitle: string;
   sectionHeading: string;
-  pageNumber: number;
+  pageNumber?: number | null;
   excerpt: string;
   sourceType: 'Demo Official Guide' | 'Uploaded Demo PDF' | 'Sample Circular';
   lastUpdated: string;
