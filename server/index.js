@@ -114,7 +114,7 @@ async function createSchema() {
       status TEXT NOT NULL DEFAULT 'processing', page_count INTEGER, created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
     );
     CREATE INDEX IF NOT EXISTS bg_rag_documents_user_idx ON bg_rag_documents(user_id, created_at DESC);
-    CREATE TABLE IF NOT EXISTS bg_rag_settings (id INTEGER PRIMARY KEY CHECK (id=1), vector_store_id TEXT NOT NULL);
+    CREATE TABLE IF NOT EXISTS bg_rag_user_stores (user_id TEXT PRIMARY KEY REFERENCES bg_users(id) ON DELETE CASCADE, vector_store_id TEXT NOT NULL);
     CREATE TABLE IF NOT EXISTS bg_sessions (
       token_hash TEXT PRIMARY KEY,
       user_id TEXT NOT NULL REFERENCES bg_users(id) ON DELETE CASCADE,
@@ -200,12 +200,13 @@ app.post("/api/auth/logout", async (req, res) => {
 });
 
 
-async function ensureVectorStore() {
-  const found = await pool.query("SELECT vector_store_id FROM bg_rag_settings WHERE id=1");
+async function ensureVectorStore(userId) {
+  const found = await pool.query("SELECT vector_store_id FROM bg_rag_user_stores WHERE user_id=$1", [userId]);
   if (found.rowCount) return found.rows[0].vector_store_id;
-  const store = await openai.vectorStores.create({ name: "BharatGuide AI Knowledge Base" });
-  await pool.query("INSERT INTO bg_rag_settings(id,vector_store_id) VALUES(1,$1) ON CONFLICT(id) DO NOTHING", [store.id]);
-  const saved = await pool.query("SELECT vector_store_id FROM bg_rag_settings WHERE id=1");
+  const store = await openai.vectorStores.create({ name: "BharatGuide AI private knowledge base" });
+  await pool.query("INSERT INTO bg_rag_user_stores(user_id,vector_store_id) VALUES($1,$2) ON CONFLICT(user_id) DO NOTHING", [userId, store.id]);
+  const saved = await pool.query("SELECT vector_store_id FROM bg_rag_user_stores WHERE user_id=$1", [userId]);
+  if (saved.rows[0].vector_store_id !== store.id) await openai.vectorStores.del(store.id).catch(() => {});
   return saved.rows[0].vector_store_id;
 }
 app.post("/api/rag/upload", rateLimited, upload.single("file"), async (req,res) => {
@@ -215,7 +216,7 @@ app.post("/api/rag/upload", rateLimited, upload.single("file"), async (req,res) 
     const user = await authenticatedUser(req);
     if (!user) return res.status(401).json({ error: "Please login before uploading a PDF." });
     if (!req.file || (req.file.mimetype !== "application/pdf" && !req.file.originalname.toLowerCase().endsWith(".pdf"))) return res.status(400).json({ error: "Upload a valid PDF file." });
-    const vectorStoreId = await ensureVectorStore();
+    const vectorStoreId = await ensureVectorStore(user.id);
     const uploaded = await openai.files.create({ file: new File([req.file.buffer], req.file.originalname, { type: "application/pdf" }), purpose: "assistants" });
     const documentId = crypto.randomUUID();
     await pool.query("INSERT INTO bg_rag_documents(id,user_id,filename,openai_file_id,vector_store_id,status) VALUES($1,$2,$3,$4,$5,'processing')", [documentId,user.id,req.file.originalname,uploaded.id,vectorStoreId]);
@@ -250,7 +251,7 @@ app.post("/api/rag/chat", rateLimited, async (req,res) => {
     const query=String(req.body?.query||"").trim();
     const language=req.body?.language==="hi"?"Hindi":"English";
     if(!query || query.length>6000) return res.status(400).json({error:"Enter a question (maximum 6000 characters)."});
-    const docs=await pool.query("SELECT DISTINCT vector_store_id FROM bg_rag_documents WHERE user_id=$1 AND status IN ('completed','in_progress') ORDER BY vector_store_id",[user.id]);
+    const docs=await pool.query("SELECT vector_store_id FROM bg_rag_user_stores WHERE user_id=$1",[user.id]);
     if(!docs.rowCount) return res.json({content:"No indexed PDF is available yet. Upload a PDF and wait until indexing is complete.",citations:[],noVerifiedSource:true});
     const response=await openai.responses.create({
       model:process.env.OPENAI_RAG_MODEL||"gpt-4.1-mini",
