@@ -42,7 +42,7 @@ export const SourceModal: React.FC<SourceModalProps> = ({
               <span>{citation.sourceType}</span>
               <span aria-hidden="true">·</span>
               <span className="font-mono tabular-nums">
-                {language === 'hi' ? `पृष्ठ ${citation.pageNumber}` : `Page ${citation.pageNumber}`}
+                {citation.pageNumber ? (language === 'hi' ? `पृष्ठ ${citation.pageNumber}` : `Page ${citation.pageNumber}`) : (language === 'hi' ? 'पृष्ठ संख्या उपलब्ध नहीं' : 'Page number unavailable')}
               </span>
               <span aria-hidden="true">·</span>
               <span>{citation.lastUpdated}</span>
@@ -71,7 +71,7 @@ export const SourceModal: React.FC<SourceModalProps> = ({
           </div>
 
           <div className="p-5 rounded-xl bg-[#F3F8F6] border border-[#2E6F5E]/20 text-[15px] leading-relaxed text-[#0F172A]">
-            {citation.excerpt}
+            {citation.excerpt || (language === 'hi' ? 'OpenAI File Search ने इस PDF को उत्तर के स्रोत के रूप में लौटाया है। इस citation में अलग से page excerpt उपलब्ध नहीं है।' : 'OpenAI File Search returned this PDF as a source. A separate page excerpt is not available in this citation.')}
           </div>
 
           <div className="flex items-center justify-between gap-4 pt-2 text-xs text-slate-500">
@@ -79,8 +79,8 @@ export const SourceModal: React.FC<SourceModalProps> = ({
               <FileText className="w-4 h-4 text-slate-400 shrink-0" />
               <span>
                 {language === 'hi'
-                  ? 'यह हैकथॉन डेमो के लिए एक उदाहरण उद्धरण है।'
-                  : 'Illustrative demo citation shown for prototype verification.'}
+                  ? 'यह स्रोत OpenAI PDF retrieval से मिला है।'
+                  : 'Source returned by OpenAI PDF retrieval.'}
               </span>
             </div>
             <button
