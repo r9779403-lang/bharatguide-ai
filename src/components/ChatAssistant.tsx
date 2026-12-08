@@ -317,12 +317,14 @@ export const ChatAssistant: React.FC<ChatAssistantProps> = ({
                         <div className="min-w-0">
                           <div className="flex items-center gap-2 text-xs text-slate-500 mb-1">
                             <span>{cit.sourceType}</span>
-                            <span aria-hidden="true">·</span>
-                            <span className="font-mono tabular-nums text-[#24594B] font-medium">
-                              {language === 'hi'
-                                ? `पृष्ठ ${cit.pageNumber}`
-                                : `Page ${cit.pageNumber}`}
-                            </span>
+                            {cit.pageNumber ? (
+                              <>
+                                <span aria-hidden="true">·</span>
+                                <span className="font-mono tabular-nums text-[#24594B] font-medium">
+                                  {language === 'hi' ? `पृष्ठ ${cit.pageNumber}` : `Page ${cit.pageNumber}`}
+                                </span>
+                              </>
+                            ) : null}
                           </div>
                           <h4 className="text-[13px] font-semibold text-[#0B162C] leading-snug line-clamp-2">
                             {cit.documentTitle}
