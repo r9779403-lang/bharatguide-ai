@@ -32,6 +32,7 @@ import {
 } from './types/bharatguide';
 
 const DOCS_STORAGE_KEY = 'bharatguide_demo_documents_v1';
+const API_BASE = (import.meta.env.VITE_API_BASE || 'https://bharatguide-ai-api.onrender.com').replace(/\\/$/, '');
 
 function loadStoredDocuments(): DemoDocument[] {
   try {
@@ -171,7 +172,36 @@ export default function App() {
 
     if (added.length > 0) {
       setDocuments((prev) => [...added, ...prev]);
-      added.forEach((doc) => simulateDocumentProcessing(doc.id));
+      added.forEach((doc) => {
+        const file = files.find((candidate) => candidate.name === doc.filename);
+        if (!file) return;
+        void (async () => {
+          try {
+            const body = new FormData();
+            body.append('file', file);
+            const response = await fetch(`${API_BASE}/api/rag/upload`, { method: 'POST', credentials: 'include', body });
+            const payload = await response.json().catch(() => ({}));
+            if (!response.ok) throw new Error(payload.error || 'PDF upload failed.');
+            setDocuments((prev) => prev.map((item) => item.id === doc.id ? { ...item, status: 'Processing', uploadProgress: 65 } : item));
+            for (let attempt = 0; attempt < 45; attempt++) {
+              await new Promise((resolve) => setTimeout(resolve, 2000));
+              const statusResponse = await fetch(`${API_BASE}/api/rag/documents`, { credentials: 'include' });
+              const statusPayload = await statusResponse.json().catch(() => ({}));
+              if (!statusResponse.ok) throw new Error(statusPayload.error || 'Could not check indexing status.');
+              const remote = statusPayload.documents?.find((item: { filename: string; status: string }) => item.filename === doc.filename);
+              if (remote?.status === 'completed') {
+                setDocuments((prev) => prev.map((item) => item.id === doc.id ? { ...item, status: 'Ready', uploadProgress: 100 } : item));
+                return;
+              }
+              if (remote?.status === 'failed') throw new Error('OpenAI indexing failed for this PDF.');
+            }
+            throw new Error('Indexing is taking longer than expected. Refresh and check again.');
+          } catch (error) {
+            console.error('RAG PDF upload failed:', error);
+            setDocuments((prev) => prev.map((item) => item.id === doc.id ? { ...item, status: 'Failed', uploadProgress: 0, sampleExcerpt: error instanceof Error ? error.message : 'PDF upload failed.' } : item));
+          }
+        })();
+      });
     }
 
     return { added, duplicates, invalid };
@@ -255,12 +285,28 @@ export default function App() {
     setRecentActivity((prev) => [newActivity, ...prev.slice(0, 4)]);
 
     try {
-      const ragReply = await queryBharatGuideAssistant({
-        query,
-        language,
-        promptKey,
-        attachedDocument: docForQuery,
+      const response = await fetch(`${API_BASE}/api/rag/chat`, {
+        method: 'POST',
+        credentials: 'include',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ query, language }),
       });
+      const payload = await response.json().catch(() => ({}));
+      if (!response.ok) throw new Error(payload.error || 'RAG service request failed.');
+      const ragReply = {
+        content: payload.content || 'No answer was returned.',
+        structuredBlocks: [],
+        citations: (payload.citations || []).map((citation: { fileId: string; filename: string; quote: string; pageNumber: number | null }, index: number) => ({
+          id: `${citation.fileId}-${index}`,
+          documentTitle: citation.filename,
+          sectionHeading: 'Retrieved PDF passage',
+          pageNumber: citation.pageNumber || 1,
+          excerpt: citation.quote || 'Source passage retrieved from the uploaded PDF.',
+          sourceType: 'Uploaded Demo PDF' as const,
+          lastUpdated: 'Indexed source',
+        })),
+        noVerifiedSource: Boolean(payload.noVerifiedSource),
+      };
 
       const assistantMsg: ChatMessage = {
         id: `ai-${Date.now()}`,
@@ -275,6 +321,19 @@ export default function App() {
         isSaved: false,
       };
 
+      setMessages((prev) => [...prev, assistantMsg]);
+    } catch (error) {
+      const assistantMsg: ChatMessage = {
+        id: `ai-error-${Date.now()}`,
+        role: 'assistant',
+        content: error instanceof Error ? error.message : 'Unable to reach BharatGuide RAG service.',
+        timestamp: formatCurrentTime(),
+        language,
+        citations: [],
+        noVerifiedSource: true,
+        feedback: null,
+        isSaved: false,
+      };
       setMessages((prev) => [...prev, assistantMsg]);
     } finally {
       setIsChatLoading(false);
